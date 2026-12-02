@@ -52,3 +52,28 @@ struct ArGraph {
   ArNode nodes[AR_MAX_NODES];   // sorted by (layer, x): the dial walks them in this order
   ArEdge edges[AR_MAX_EDGES];
 };
+
+// Archon's Attention Queue, as served by the host's /api/attention (polled every few seconds).
+#define AT_MAX_ITEMS 6
+
+struct AtItem {
+  uint32_t refHash;      // FNV-1a of the queue entry's ref: how the dial knows it is new
+  char kind[20];         // attention, awaiting_response, usage_limit, stopped, ...
+  char project[32];
+  char item[42];
+  char workflow[32];
+  char node[32];
+  char form[14];         // message / approval / select / multi_select ("" when not an ask)
+  char message[204];
+  uint8_t options;
+  bool priority;
+  time_t pausedAt;
+};
+
+struct AtQueue {
+  uint32_t seq;          // bumped on every finished fetch, good or bad
+  bool ok;
+  uint8_t count;         // true queue length (items[] holds the first AT_MAX_ITEMS)
+  uint8_t n;
+  AtItem items[AT_MAX_ITEMS];
+};

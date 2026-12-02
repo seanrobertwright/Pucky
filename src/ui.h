@@ -15,3 +15,16 @@ void uiArchonInit();
 void uiShowRunList(const ArRuns &runs, int sel, bool loading);
 void uiShowRunGraph(const ArGraph &graph, int focus, bool loading);
 void uiGraphTick();                                       // ~2 Hz: pulses the running nodes
+
+// Archon Factory page (ui_factory.cpp): the pack's map as a pipeline. focus -1 = frame the busiest row.
+void uiFactoryInit();
+void uiShowFactory(const Model &m, uint8_t idx, int focus, bool walking);
+void uiFactoryTick(const Model &m);                       // ~2 Hz: clock + pulse
+int  uiFactoryHottest(const Factory &f);
+
+// Attention Queue alert (ui_alert.cpp), drawn on the top layer over whatever screen is up
+void uiAlertInit();
+void uiAlertFlash(const AtItem &first, uint8_t count);    // the light show, until the user reacts
+void uiAlertCard(const AtQueue &q, int sel);              // the ask itself
+void uiAlertHide();
+void uiAlertBadge(uint8_t count);                         // bell pill at 12 o'clock; 0 hides it

@@ -368,9 +368,9 @@ static void buildOverview() {
 void uiShowOverview(const Model &m, uint8_t currentIdx) {
   if (lv_screen_active() != scrOver) lv_screen_load_anim(scrOver, LV_SCR_LOAD_ANIM_FADE_IN, 200, 0, false);
   // 9 mini arcs of 104 px would sit ~5 px apart on r=160; shrink them and widen the ring instead
-  const bool crowded = m.nProviders > 8;
-  const float R = crowded ? 165.0f : 160.0f;
-  const int arcSz = crowded ? 96 : 104;
+  const bool crowded = m.nProviders > 8, packed = m.nProviders > 9;
+  const float R = packed ? 168.0f : crowded ? 165.0f : 160.0f;
+  const int arcSz = packed ? 88 : crowded ? 96 : 104;
   for (int i = 0; i < MAX_PROVIDERS; i++) {
     if (i >= m.nProviders) {
       lv_obj_add_flag(ovArc[i], LV_OBJ_FLAG_HIDDEN);
@@ -387,6 +387,7 @@ void uiShowOverview(const Model &m, uint8_t currentIdx) {
     lv_obj_align(ovArc[i], LV_ALIGN_CENTER, cx, cy);
     lv_obj_align(ovIcon[i], LV_ALIGN_CENTER, cx, cy);
     if (st) lv_image_set_src(ovIcon[i], st->icon64);
+    lv_image_set_scale(ovIcon[i], packed ? 180 : 200);
     uint32_t col = statusColor(p.status, st ? st->accent : 0xFFFFFF);
     if (p.kind == Kind::Runs && p.runs.running && p.status == Status::Ok) col = C_RUN;   // something is running
     setArcColor(ovArc[i], col);
@@ -395,6 +396,11 @@ void uiShowOverview(const Model &m, uint8_t currentIdx) {
     int32_t v = 0;
     if (p.kind == Kind::Windows && p.nWindows) v = (int32_t)(p.windows[0].usedPct * 10);
     else if (p.kind == Kind::Money) v = p.money.total > 0 ? (int32_t)(p.money.remaining / p.money.total * 1000) : 1000;
+    else if (p.kind == Kind::Factory) {           // share of the items in flight that are being worked on
+      const Factory &f = m.factory;
+      v = f.items ? (int32_t)((uint32_t)f.working * 1000 / f.items) : 0;
+      if (f.needYou && p.status != Status::Stale) setArcColor(ovArc[i], C_WARN);
+    }
     else if (p.kind == Kind::Runs) {              // success rate of the finished runs
       uint64_t fin = (uint64_t)p.runs.completed + p.runs.failed + p.runs.cancelled;
       v = fin ? (int32_t)((uint64_t)p.runs.completed * 1000 / fin) : 0;
@@ -485,5 +491,7 @@ void uiInit() {
   buildOverview();
   buildMessage();
   uiArchonInit();
+  uiFactoryInit();
+  uiAlertInit();                  // last: its layers sit above the message overlay
   lv_screen_load(scrProv);
 }

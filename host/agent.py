@@ -14,13 +14,13 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import status as st
-from providers import ProviderError, archon
+from providers import ProviderError, archon, factory
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAMES = {"claude": "Claude Code", "codex": "Codex", "openrouter": "OpenRouter", "antigravity": "Antigravity",
          "gemini": "Gemini", "zai": "z.AI GLM", "deepseek": "DeepSeek", "kiro": "Kiro",
-         "copilot": "GitHub Copilot", "archon": "Archon"}
-DEFAULT_ORDER = ["claude", "codex", "copilot", "kiro", "openrouter", "antigravity", "zai", "deepseek", "archon"]
+         "copilot": "GitHub Copilot", "archon": "Archon", "factory": "Factory"}
+DEFAULT_ORDER = ["claude", "codex", "copilot", "kiro", "openrouter", "antigravity", "zai", "deepseek", "archon", "factory"]
 MAX_BACKOFF = 1800
 
 
@@ -97,6 +97,11 @@ class Agent:
         for p in self.pollers:
             p.start()
 
+    def archon_cfg(self) -> dict:
+        """Where Archon lives: the archon provider's settings, else the factory's."""
+        prov = self.cfg.get("providers", {})
+        return {**prov.get("factory", {}), **prov.get("archon", {})}
+
     def refresh_all(self) -> None:
         for p in self.pollers:
             p.wake.set()
@@ -152,6 +157,27 @@ def make_handler(agent: Agent):
                 except Exception as e:      # adapter bug: tell the device instead of dropping the socket
                     log(f"[archon] {path} internal error: {e!r}")
                     self._send(500, json.dumps({"error": f"internal: {e!r}"[:120]}).encode(), "application/json")
+            elif path == "/api/attention":
+                # the Attention Queue, polled by the dial every few seconds to flash when something new waits
+                try:
+                    self._send(200, json.dumps(factory.attention(agent.archon_cfg())).encode(), "application/json")
+                except ProviderError as e:
+                    self._send(502, json.dumps({"error": str(e)}).encode(), "application/json")
+                except Exception as e:
+                    log(f"[attention] internal error: {e!r}")
+                    self._send(500, json.dumps({"error": f"internal: {e!r}"[:120]}).encode(), "application/json")
+            elif path == "/api/attention/test":
+                # /api/attention/test?seconds=120&msg=...  add a fake entry; ?clear=1 removes them all
+                query = urllib.parse.parse_qs(self.path.partition("?")[2])
+                if query.get("clear"):
+                    factory.clear_tests()
+                    out = {"ok": True, "cleared": True}
+                else:
+                    raw = (query.get("seconds") or ["120"])[0]
+                    secs = int(raw) if raw.isdigit() else 120
+                    out = {"ok": True, "item": factory.inject_test((query.get("msg") or [""])[0], secs)}
+                log(f"[attention] test: {out}")
+                self._send(200, json.dumps(out).encode(), "application/json")
             elif path == "/":
                 s = agent.status()
                 rows = "".join(
@@ -161,7 +187,8 @@ def make_handler(agent: Agent):
                         f"background:#111;color:#ddd;padding:1em}}td{{padding:.3em .8em}}.ok{{color:#6c6}}"
                         f".warn{{color:#fc6}}.crit{{color:#f66}}.stale{{color:#888}}.error{{color:#f66}}</style>"
                         f"<h3>Pucky host — spend/30d ${s['spend_30d_usd']}</h3><table>{rows}</table>"
-                        f"<p><a href=/api/status>/api/status</a> · <a href=/api/refresh>/api/refresh</a></p>")
+                        f"<p><a href=/api/status>/api/status</a> · <a href=/api/refresh>/api/refresh</a> · "
+                        f"<a href=/api/attention>/api/attention</a> · <a href=/api/attention/test>test alert</a></p>")
                 self._send(200, html.encode(), "text/html; charset=utf-8")
             else:
                 self._send(404, b"not found", "text/plain")
@@ -187,6 +214,11 @@ def _fmt(p: dict) -> str:
         r = p["runs"]
         return (f"{r['running']} running · {r['completed']} completed · {r['failed']} failed · "
                 f"{r['cancelled']} cancelled" + (f" · {r['waiting']} waiting" if r["waiting"] else ""))
+    elif p.get("kind") == "factory":
+        f = p["factory"]
+        stages = " → ".join(f"{s['label']} {s['items']}" for s in f["stages"])
+        return (f"{f['pack']} @ {f['project']}: {f['items']} in flight · {f['working']} working · "
+                f"{f['need_you']} need you · {f['decide']} to decide — {stages}")
     else:
         return "—"
     if p.get("requests_30d") is not None:

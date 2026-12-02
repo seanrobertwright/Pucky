@@ -42,6 +42,7 @@ static const ProviderStyle PROVIDER_STYLES[] = {
   {"kiro",       &icon_kiro_96,       &icon_kiro_64,       0x9B5CF6},
   {"copilot",    &icon_copilot_96,    &icon_copilot_64,    0xE6EDF3},
   {"archon",     &icon_archon_96,     &icon_archon_64,     0xD61CF2},
+  {"factory",    &icon_archon_96,     &icon_archon_64,     0xFF7A45},   // Archon's Factory map
 };
 
 inline const ProviderStyle *providerStyle(const char *id) {

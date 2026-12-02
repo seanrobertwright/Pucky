@@ -103,6 +103,10 @@ def build_provider(pid: str, name: str, rec: dict, th: dict, poll_s: int, now: f
         # status or the LED; only freshness (below) can change it from "ok"
         out["runs"] = res["runs"]
         status = "ok"
+    elif res["kind"] == "factory":
+        # amber while an item on the map waits on a person; the dial's alert does the shouting
+        out["factory"] = res["factory"]
+        status = "warn" if res["factory"].get("need_you") else "ok"
     else:
         m = dict(res["money"])
         remaining = m["remaining_usd"]

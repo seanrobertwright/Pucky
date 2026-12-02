@@ -16,7 +16,8 @@ static uint32_t lastInputMs = 0, lastCycleMs = 0, lastTickMs = 0, pauseUntilMs =
 static bool dimmed = false, messageShown = true;
 
 // Archon drill-down, opened by touching the Archon page: run list -> workflow graph.
-enum class Sub : uint8_t { None, Runs, Graph };
+// Factory walk, opened by touching the Factory page: the knob moves along the pipeline's rows.
+enum class Sub : uint8_t { None, Runs, Graph, Factory };
 static const uint32_t RUNS_REFRESH_MS = 10000, GRAPH_REFRESH_MS = 8000, SUB_IDLE_MS = 5 * 60000;
 static Sub sub = Sub::None;
 static ArRuns arRuns;             // static: these are kilobytes, keep them off the loop stack
@@ -24,6 +25,18 @@ static ArGraph arGraph, arGraphNew;
 static int runSel = 0, nodeFocus = 0;
 static bool subLoading = false, focusPlaced = false;
 static uint32_t runsSeqSeen = 0, graphSeqSeen = 0, subFetchMs = 0;
+static int fxFocus = 0;
+
+// Attention Queue alert: flash on anything new until the user reacts, then show the ask; a badge stays
+// while the queue is not empty. Entries are known by a hash of their ref; the ring remembers the last
+// 32 so an entry that drops out of a short read and comes back does not flash twice.
+enum class Alert : uint8_t { None, Flash, Card };
+static const uint32_t CARD_IDLE_MS = 5 * 60000;
+static Alert alert = Alert::None;
+static AtQueue atq, atqFresh;
+static uint32_t atqSeqSeen = 0, seenRefs[32];
+static uint8_t seenNext = 0, seenN = 0, badgeShown = 0;
+static int alertSel = 0;
 
 static Status worstStatus() {
   Status w = Status::None;
@@ -40,7 +53,13 @@ static Status worstStatus() {
 // Single-colour LED: encode state as a breathing pattern.
 static void updateLed() {
   uint32_t t = millis();
+  if (alert == Alert::Flash) {                              // triple strobe, then a breath
+    uint32_t ph = t % 1000;
+    boardLed((ph < 50 || (ph >= 120 && ph < 170) || (ph >= 240 && ph < 290)) ? 100 : 0);
+    return;
+  }
   Status w = worstStatus();
+  if (atq.ok && atq.count && w != Status::Crit) w = Status::Warn;   // something waits on you: amber breathing
   float period, lo, hi;
   switch (w) {
     case Status::Crit:  period = 600;  lo = 0;  hi = 100; break;
@@ -66,6 +85,8 @@ static void render(bool animate) {
   if (sub == Sub::Runs) { uiShowRunList(arRuns, runSel, subLoading); return; }
   if (sub == Sub::Graph) { uiShowRunGraph(arGraph, nodeFocus, subLoading); return; }
   if (overview) uiShowOverview(model, page);
+  else if (page < model.nProviders && model.providers[page].kind == Kind::Factory)
+    uiShowFactory(model, page, sub == Sub::Factory ? fxFocus : -1, sub == Sub::Factory);
   else uiShowProvider(model, page, animate);
 }
 
@@ -78,6 +99,16 @@ static void gotoPage(int delta) {
 
 static bool onArchonPage() {
   return model.valid && !overview && page < model.nProviders && model.providers[page].kind == Kind::Runs;
+}
+
+static bool onFactoryPage() {
+  return model.valid && !overview && page < model.nProviders && model.providers[page].kind == Kind::Factory;
+}
+
+static void enterFactory() {
+  sub = Sub::Factory;
+  fxFocus = uiFactoryHottest(model.factory);
+  render(false);
 }
 
 static void enterRuns() {
@@ -153,6 +184,10 @@ static void subTick(uint32_t now) {
       netArchonRequestGraph(arGraph.id);
     }
     uiGraphTick();
+  } else if (sub == Sub::Factory) {
+    if (!onFactoryPage()) { exitSub(); return; }      // the provider list changed under us
+    if (fxFocus >= model.factory.nStages) fxFocus = model.factory.nStages ? model.factory.nStages - 1 : 0;
+    uiFactoryTick(model);
   }
   if (now - lastInputMs > SUB_IDLE_MS) exitSub();     // left open: go back to being a usage dial
 }
@@ -161,7 +196,13 @@ static void subTick(uint32_t now) {
 static bool subInput(InputEvent ev) {
   if (sub == Sub::None) return false;
   int dir = ev == InputEvent::CW ? 1 : ev == InputEvent::CCW ? -1 : 0;
-  if (sub == Sub::Runs) {
+  if (sub == Sub::Factory) {
+    if (dir && model.factory.nStages) {
+      fxFocus = constrain(fxFocus + dir, 0, model.factory.nStages - 1);
+      render(false);
+    } else if (ev == InputEvent::Tap) netRequestRefresh();          // refresh now
+    else if (ev == InputEvent::Click || ev == InputEvent::DoubleClick) exitSub();
+  } else if (sub == Sub::Runs) {
     if (dir && arRuns.ok && arRuns.n) {
       runSel = constrain(runSel + dir, 0, arRuns.n - 1);
       render(false);
@@ -176,6 +217,81 @@ static bool subInput(InputEvent ev) {
       netArchonRequestGraph(arGraph.id);
     } else if (ev == InputEvent::Click) enterRuns();  // back one level
     else if (ev == InputEvent::DoubleClick) exitSub();
+  }
+  return true;
+}
+
+static bool seenRef(uint32_t h) {
+  for (int i = 0; i < seenN; i++) if (seenRefs[i] == h) return true;
+  return false;
+}
+
+static void markSeen(uint32_t h) {
+  seenRefs[seenNext] = h;
+  seenNext = (seenNext + 1) % 32;
+  if (seenN < 32) seenN++;
+}
+
+static void wakeScreen() {
+  lastInputMs = millis();
+  if (dimmed) { boardBacklight(80); dimmed = false; }
+}
+
+static void alertClose() {
+  alert = Alert::None;
+  uiAlertHide();
+  render(false);
+}
+
+// Pick up a finished read of the queue: flash on anything not seen before, keep the card current.
+static void alertTick(uint32_t now) {
+  if (netAttentionSeq() != atqSeqSeen) {
+    netAttentionGet(atqFresh);
+    atqSeqSeen = atqFresh.seq;
+    if (atqFresh.ok) {                                // a failed read is not an empty queue
+      uint32_t keep = alert == Alert::Card && alertSel < atq.n ? atq.items[alertSel].refHash : 0;
+      atq = atqFresh;
+      int firstNew = -1;
+      for (int i = 0; i < atq.n; i++) {
+        if (seenRef(atq.items[i].refHash)) continue;
+        markSeen(atq.items[i].refHash);
+        if (firstNew < 0) firstNew = i;
+      }
+      if (!atq.count) {
+        if (alert != Alert::None) alertClose();       // answered elsewhere: stand down
+      } else if (firstNew >= 0) {
+        Serial.printf("[attention] new (%u waiting): %s | %s\n", atq.count, atq.items[firstNew].project,
+                      atq.items[firstNew].message);
+        alert = Alert::Flash;
+        alertSel = firstNew;
+        uiAlertFlash(atq.items[firstNew], atq.count);
+        wakeScreen();
+      } else if (alert == Alert::Card) {
+        alertSel = 0;
+        for (int i = 0; i < atq.n; i++) if (atq.items[i].refHash == keep) alertSel = i;
+        uiAlertCard(atq, alertSel);
+      }
+      if (atq.count != badgeShown) { badgeShown = atq.count; uiAlertBadge(badgeShown); }
+    }
+  }
+  if (alert == Alert::Card && now - lastInputMs > CARD_IDLE_MS) alertClose();
+}
+
+// Knob and touch while the alert is up: the first input of a flash opens the card; on the card the
+// knob steps through the queue and a press or tap puts it away. Returns false when no alert is up.
+static bool alertInput(InputEvent ev) {
+  if (alert == Alert::None) return false;
+  if (alert == Alert::Flash) {
+    alert = Alert::Card;
+    uiAlertCard(atq, alertSel);
+    return true;
+  }
+  int dir = ev == InputEvent::CW ? 1 : ev == InputEvent::CCW ? -1 : 0;
+  if (dir) {
+    if (atq.n) alertSel = constrain(alertSel + dir, 0, atq.n - 1);
+    uiAlertCard(atq, alertSel);
+  } else if (ev != InputEvent::None) {
+    alertClose();
   }
   return true;
 }
@@ -203,6 +319,11 @@ void loop() {
 
   // --- input
   InputEvent ev = inputPoll();
+  if (ev != InputEvent::None && alert != Alert::None) {
+    noteInput();
+    alertInput(ev);
+    ev = InputEvent::None;
+  }
   if (ev != InputEvent::None && sub != Sub::None) {
     noteInput();
     subInput(ev);
@@ -212,6 +333,7 @@ void loop() {
     case InputEvent::Tap:
       noteInput();
       if (onArchonPage()) enterRuns();
+      else if (onFactoryPage()) enterFactory();
       break;
     case InputEvent::CW:  noteInput(); gotoPage(+1); break;
     case InputEvent::CCW: noteInput(); gotoPage(-1); break;
@@ -232,7 +354,7 @@ void loop() {
   // --- periodic: model refresh, clock, LED, auto-cycle
   if (now - lastTickMs >= UI_TICK_MS) {
     lastTickMs = now;
-    Model fresh;
+    static Model fresh;           // ~4 KB with the factory map: keep it off the loop stack
     netGetModel(fresh);
     bool becameValid = fresh.valid && !model.valid;
     bool changed = fresh.valid && fresh.lastOkMs != model.lastOkMs;
@@ -249,11 +371,14 @@ void loop() {
       render(true);
     }
 
-    if (sub != Sub::None) subTick(now);
-    else if (model.valid && (becameValid || changed)) render(false);
-    else uiTick(model, page, overview);
+    if (sub != Sub::None) {
+      if (sub == Sub::Factory && changed) render(false);
+      subTick(now);
+    } else if (model.valid && (becameValid || changed)) render(false);
+    else { uiTick(model, page, overview); uiFactoryTick(model); }
+    alertTick(now);
 
-    if (model.valid && sub == Sub::None && !overview && now > pauseUntilMs && now - lastInputMs > IDLE_RESUME_MS &&
+    if (model.valid && sub == Sub::None && alert == Alert::None && !overview && now > pauseUntilMs && now - lastInputMs > IDLE_RESUME_MS &&
         now - lastCycleMs >= AUTOCYCLE_MS) {
       lastCycleMs = now;
       gotoPage(+1);

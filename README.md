@@ -13,6 +13,12 @@ usage meter: it counts your [Archon](https://github.com/coleam00/Archon) workflo
 to pick one and touch again to open its workflow graph: nodes coloured by state, the dial walks from
 node to node and the view pans to follow. Press the knob to step back out.
 
+A second Archon page, **Factory**, mirrors Archon's Factory tab: the
+stages of the workflow pack your project stages, as a pipeline with the items in each (touch it and turn the
+dial to walk the stages). And whenever Archon's **Attention Queue** gets something new — a question, an
+approval gate, a usage limit — Pucky drops whatever it is showing for a full-screen flash; touch or turn to
+read the ask. Try it with `http://<your PC>:8787/api/attention/test`.
+
 It runs on an [Elecrow CrowPanel 2.1" rotary display](docs/crowpanel-2.1-rotary.md) (ESP32-S3,
 480×480 round IPS, rotary knob with push) and is fed by a tiny Python agent on your PC. A
 3D-printable desk dock is included, modelled and verified with the `3d-skills` toolkit's
@@ -53,6 +59,7 @@ The display only renders it. Adding or fixing a provider is a Python change — 
 | OpenRouter | credits left, 30-day spend (+ requests/tokens with a management key) | API key |
 | DeepSeek | balance, 30-day cost/requests/tokens | API key (+ optional dashboard session token) |
 | Archon | workflow runs: how many are running, completed, failed, cancelled (all-time, as on Archon's dashboard) | local Archon backend on `localhost:3090`, no auth |
+| Factory | Archon's Factory map: items in flight per stage group, working, needing you, merged in 7 days | same backend; needs a project that stages a pack (`demo = true` to preview) |
 
 Every page also shows the clock, Wi-Fi state and "updated N s ago"; the overview page adds
 total AI spend over 30 days (pay-per-use spend plus any subscription fees you enter).

@@ -80,6 +80,32 @@ static bool parseInto(Model &m, const String &body) {
       pr.runs.cancelled = r["cancelled"] | 0u;
       pr.runs.waiting = r["waiting"] | 0u;
       pr.runs.total = r["total"] | 0u;
+    } else if (!strcmp(kind, "factory")) {
+      pr.kind = Kind::Factory;
+      Factory &f = m.factory;
+      memset(&f, 0, sizeof f);
+      JsonObject fo = p["factory"];
+      copyStr(f.project, sizeof f.project, fo["project"]);
+      copyStr(f.pack, sizeof f.pack, fo["pack"]);
+      f.items = fo["items"] | 0;
+      f.working = fo["working"] | 0;
+      f.needYou = fo["need_you"] | 0;
+      f.decide = fo["decide"] | 0;
+      f.merged7d = fo["merged_7d"] | 0;
+      f.landed = fo["landed"] | 0;
+      for (JsonObject so : fo["stages"].as<JsonArray>()) {
+        if (f.nStages >= FX_MAX_STAGES) break;
+        FxStage &st = f.stages[f.nStages++];
+        copyStr(st.label, sizeof st.label, so["label"]);
+        copyStr(st.detail, sizeof st.detail, so["detail"]);
+        st.items = so["items"] | 0;
+        st.working = so["working"] | 0;
+        st.needYou = so["need_you"] | 0;
+        for (JsonVariant t : so["titles"].as<JsonArray>()) {
+          if (st.nTitles >= FX_MAX_TITLES) break;
+          copyStr(st.titles[st.nTitles++], sizeof st.titles[0], t.as<const char *>());
+        }
+      }
     } else {
       pr.kind = Kind::None;
     }
@@ -124,7 +150,8 @@ static NodeState parseNodeState(const char *s) {
 }
 
 // GET a host JSON endpoint. On failure `err` gets the host's {"error": ...} text or the HTTP code.
-static bool getJson(const String &url, uint32_t timeoutMs, JsonDocument &doc, char *err, size_t errLen) {
+static bool getJson(const String &url, uint32_t timeoutMs, JsonDocument &doc, char *err, size_t errLen,
+                    bool logOk = true) {
   HTTPClient http;
   http.setTimeout(timeoutMs);
   http.setConnectTimeout(HTTP_TIMEOUT_MS);
@@ -141,7 +168,7 @@ static bool getJson(const String &url, uint32_t timeoutMs, JsonDocument &doc, ch
     copyStr(err, errLen, "host unreachable");
   }
   http.end();
-  Serial.printf("[net] GET %s -> %d%s%s\n", url.c_str(), code, ok ? "" : "  ", ok ? "" : err);
+  if (!ok || logOk) Serial.printf("[net] GET %s -> %d%s%s\n", url.c_str(), code, ok ? "" : "  ", ok ? "" : err);
   return ok;
 }
 
@@ -219,6 +246,49 @@ static void fetchGraph() {
   xSemaphoreGive(mtx);
 }
 
+// ------------------------------------------------------------------ Attention Queue
+static const uint32_t ATTN_POLL_MS = 4000;
+static AtQueue atQueue = {}, atTmp;
+static volatile uint32_t atSeq = 0;
+
+static uint32_t fnv1a(const char *s) {
+  uint32_t h = 2166136261u;
+  while (s && *s) { h ^= (uint8_t)*s++; h *= 16777619u; }
+  return h;
+}
+
+static void fetchAttention() {
+  AtQueue &q = atTmp;
+  memset(&q, 0, sizeof q);
+  JsonDocument doc;
+  char err[48];
+  q.ok = getJson(apiUrl("/api/attention"), 4000, doc, err, sizeof err, false);
+  if (q.ok) {
+    q.count = min(255, (int)(doc["count"] | 0));
+    for (JsonObject o : doc["items"].as<JsonArray>()) {
+      if (q.n >= AT_MAX_ITEMS) break;
+      AtItem &it = q.items[q.n++];
+      it.refHash = fnv1a(o["ref"] | "");
+      copyStr(it.kind, sizeof it.kind, o["kind"]);
+      copyStr(it.project, sizeof it.project, o["project"]);
+      copyStr(it.item, sizeof it.item, o["item"]);
+      copyStr(it.workflow, sizeof it.workflow, o["workflow"]);
+      copyStr(it.node, sizeof it.node, o["node"]);
+      copyStr(it.form, sizeof it.form, o["form"]);
+      copyStr(it.message, sizeof it.message, o["message"]);
+      it.options = o["options"] | 0;
+      it.priority = o["priority"] | false;
+      it.pausedAt = o["paused_at"] | 0L;
+    }
+    if (q.count < q.n) q.count = q.n;
+  }
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  atSeq = atSeq + 1;              // only this task writes it
+  q.seq = atSeq;
+  atQueue = q;
+  xSemaphoreGive(mtx);
+}
+
 static void askHostToRefresh() {
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
@@ -253,6 +323,7 @@ static void netTask(void *) {
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   uint32_t nextPoll = 0;            // millis() at which to read status next
   uint32_t followUp = 0;            // second read after a refresh (0 = none pending)
+  uint32_t nextAttn = 0;            // millis() at which to read the attention queue next
   bool first = true;
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
@@ -271,10 +342,12 @@ static void netTask(void *) {
     }
     if (wantRuns) { wantRuns = false; fetchRuns(); now = millis(); }
     if (wantGraph) { wantGraph = false; fetchGraph(); now = millis(); }
+    if ((int32_t)(now - nextAttn) >= 0) { fetchAttention(); now = millis(); nextAttn = now + ATTN_POLL_MS; }
     if (nextPoll == 0 || (int32_t)(now - nextPoll) >= 0) {
       if (followUp && (int32_t)(now - followUp) >= 0) { followUp = 0; refreshing = false; }
       nextPoll = followUp ? followUp : now + POLL_MS;
-      Model fresh = {};
+      static Model fresh;           // ~4 KB with the factory map: keep it off this task's stack
+      memset(&fresh, 0, sizeof fresh);
       bool ok = pollOnce(fresh);
       xSemaphoreTake(mtx, portMAX_DELAY);
       if (ok) {
@@ -333,3 +406,11 @@ void netRequestRefresh() { refreshNow = true; }
 bool netRefreshing() { return refreshing; }
 bool netWifiConnected() { return WiFi.status() == WL_CONNECTED; }
 int netRssi() { return WiFi.RSSI(); }
+
+uint32_t netAttentionSeq() { return atSeq; }
+
+void netAttentionGet(AtQueue &out) {
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  out = atQueue;
+  xSemaphoreGive(mtx);
+}

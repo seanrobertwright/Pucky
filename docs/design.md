@@ -30,6 +30,7 @@ Later additions: GitHub Copilot, Kiro, and an Archon workflow monitor (§2, §3,
 | GitHub Copilot (Pro) | windows: monthly premium requests | `GET https://api.github.com/copilot_internal/user` -> `quota_snapshots.premium_interactions{entitlement, credits_used, remaining}`, `quota_reset_date` | Bearer token from `gh auth token`, read-only. | High (confirmed live 2026-09-12) |
 | Kiro | windows: monthly credits, bonus, overage | `GET https://codewhisperer.us-east-1.amazonaws.com/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&profileArn=...` -> `usageBreakdownList[CREDIT]`, `nextDateReset`, `subscriptionInfo` | Bearer `accessToken` from `~/.aws/sso/cache/kiro-auth-token.json`, read-only; expired -> stale until Kiro IDE refreshes it. | Medium (request format from Q Developer CLI client + community proxies) |
 | Archon (workflow runs) | runs: running / completed / failed / cancelled (+ waiting = pending + paused) | `GET <base_url>/api/dashboard/runs?limit=1` -> `counts{all, running, completed, failed, cancelled, pending, paused}`. The counts are server-side totals that ignore `limit`, so one tiny request per poll; `?after=<ISO time>` would scope them to a window but running runs older than the window would drop out, so the totals are all-time (same as Archon's dashboard header). | None (local backend, default `http://localhost:3090`). Server down = `error` "Archon not reachable", not stale. | High (confirmed live 2026-11-12, OpenAPI at `/api/openapi.json`) |
+| Archon Factory (`factory`) | factory: the console's Factory map (`/console/factory`) — one row per card (a group of stages, or a lone stage) with items in flight / working / needs you | `GET /api/codebases` -> first codebase with `item_packs` (or config `project`/`pack`); `GET /api/packs/<pack>/graph?codebaseId=` -> in-flow `stages`, `groups`, `document.exit`; `GET /api/items/window?project=<codebase id>&pack=&states=running,waiting,queued,failed,stopped` (in flight; failed/stopped = "to decide") and `states=done&since=<7 d ago>` (merged / 7 d, counted on the landed card). An item sits in the stage of its standing run's `pack.workflow`; "needs you" = an Attention Queue entry for the same item key. Mirrors the console's `Zm`/`Cde`/`uf`. | None (same local backend). No project staging a pack = `error` "no project stages a pack". `demo = true` serves made-up data. | Medium (console bundle read 2026-12-02; endpoints in `/api/openapi.json`) |
 | ~~Gemini CLI~~ | retired by Google 2026-06-18; adapter kept but disabled (its OAuth client is rejected: "unsupported client") | | | |
 | z.AI GLM Coding Plan | windows: 5 h, 7 d (+ monthly MCP tools on higher plans); 30-day calls/tokens | `GET https://api.z.ai/api/monitor/usage/quota/limit` -> `data.limits[]{type, unit, number, percentage, nextResetTime}` (`unit` 3 = hours, 6 = weeks; `type` TIME_LIMIT = monthly MCP). `GET .../model-usage?startTime=&endTime=` (`yyyy-MM-dd HH:mm:ss`) -> `data.totalUsage{totalModelCallCount, totalTokensUsage}`. | `Authorization: <api key>` (**no** "Bearer"), `Accept-Language: en-US,en`. Key from config. | High (confirmed live 2026-09-12) |
 | OpenRouter | credits (+ optional 30-day spend/requests/tokens) | `GET https://openrouter.ai/api/v1/credits` -> `data.total_credits`, `data.total_usage`; remaining = diff. 30-day spend from daily `total_usage` snapshots, **or** exact from `GET /api/v1/activity` (last 30 completed UTC days, rows `{usage, byok_usage_inference, requests, prompt_tokens, completion_tokens, reasoning_tokens}`) when a management key is configured. | `Authorization: Bearer <key>`; activity needs a *management* key (`management_key` in config) | High (documented, confirmed live) |
@@ -77,6 +78,31 @@ Archon is the one provider of `kind: "runs"` — no windows or money, just talli
 Its `status` is `ok` unless the data is stale/unreachable: the tallies are all-time, so a non-zero `failed`
 is permanent and must not turn the LED amber.
 
+The Factory is `kind: "factory"` (status `warn` while any item on the map needs you):
+
+```json
+{ "id": "factory", "name": "Factory", "kind": "factory", "status": "ok", "plan": "factory-practice",
+  "factory": { "project": "factory-practice", "pack": "archon-software-factory", "landed": 3,
+    "items": 1, "working": 1, "need_you": 0, "decide": 0, "merged_7d": 0, "off_map": 0,
+    "stages": [ { "label": "Checks", "items": 1, "working": 1, "need_you": 0,
+                  "titles": ["issue-2"], "detail": "Stage check 1" }, "..." ] } }
+```
+
+**Attention Queue** — `GET /api/attention` (not part of the status poll; the dial reads it every 4 s).
+The host digests Archon's `GET /api/runs/attention` (2 s cache): every entry kind (asks, approval gates,
+usage limits, stopped items, overdue waits, refused starts...) becomes one line of plain ASCII, priority
+first, then oldest:
+
+```json
+{ "now": 1796232200, "count": 1, "items": [ { "ref": "...", "kind": "attention", "project": "factory-practice",
+  "item": "issue-2", "workflow": "plan", "node": "approve", "form": "approval", "options": 2,
+  "priority": false, "paused_at": 1796232100, "message": "Approve the plan for issue #2?" } ] }
+```
+
+A failed read answers 502 (the dial keeps its last view: an unreachable Archon is not an empty queue).
+`GET /api/attention/test?seconds=120&msg=...` adds a fake entry for that long (`?clear=1` drops them), so
+the alert can be tried without a workflow asking anything.
+
 `status` ∈ `ok | warn | crit | stale | error`. `error` carries `"message"`. Order of `providers`
 is the dial order. Unknown fields are ignored by the device (forward compatible).
 
@@ -100,6 +126,20 @@ the 30-day spend (money kind). Currently populated by z.AI (always), OpenRouter 
 visible); the centre is a 2×2 grid of the four counts (zero = grey) over their captions, "N workflow runs"
 under the name, and "N waiting" when runs are queued or paused at an approval gate. Stale data dims the ring.
 
+**Factory page** (`kind: "factory"`, its own canvas): "Factory" over `pack | project`, then the map as a
+vertical pipeline — one rounded row per card with a state dot on a spine, its label, what is going on
+("▶ 1 working", "🔔 1 needs you", "waiting", "empty") and the item count. Row colour: amber = needs you,
+blue = working, green = items waiting, grey = empty; amber and blue rows pulse. Up to four rows fit and are
+centred; longer maps pan to the busiest row (needs you > working > items). Bottom band: totals
+("N in flight | N working", then needs-you / to-decide / merged-7d).
+
+**Attention alert** (top layer, over any screen): a new queue entry starts a full-screen light show —
+hue-cycling backdrop that strobes white on the beat, neon rings pouring out of the centre, counter-spinning
+rim arcs, "HEY!" bouncing over "Archon needs you" with the project and item — and wakes a dimmed backlight.
+It runs until any knob or touch input, which opens the **ask card**: project, item, `workflow | node`, the
+question (up to six lines), how to answer ("approve or reject in Archon", "N options"), amber rim breathing.
+Afterwards a bell pill with the queue length sits at 12 o'clock until the queue is empty.
+
 **Overview page** (double-click): mini arcs arranged on a ring with icons (nine now: they shrink to 96 px on r=165 so
 neighbours keep ~17 px apart; Archon's arc is the success rate of finished runs, blue while anything is running); centre shows `AI spend / 30d $84`. Rotating from here jumps to that provider's page.
 
@@ -113,9 +153,11 @@ neighbours keep ~17 px apart; Archon's arc is the success rate of finished runs,
 | Press | Refresh now: device calls the host's `/api/refresh` (wakes every provider poller), re-reads `/api/status` after 3 s and again after 8 s, showing "refreshing…" in place of the age line meanwhile; pauses auto-cycle for 60 s |
 | Double-click | Toggle overview page |
 | Idle | Auto-cycle every 8 s, resuming 30 s after the last input |
-| LED (GPIO 43) | Breathes in the colour of the **worst** provider status (ok = dim white, warn = amber, crit = red, all stale = slow grey pulse) |
-| Touch (CST8xx, polled over I2C every 20 ms) | Only a tap is recognised (down and up within 0.7 s, under 40 px of travel). On the Archon page: open the run list. Run list: open the selected run's graph. Graph: refresh now. Ignored elsewhere. |
+| LED (GPIO 43) | Breathes in the colour of the **worst** provider status (ok = dim white, warn = amber, crit = red, all stale = slow grey pulse). Attention flash: triple strobe every second; queue not empty: at least the amber breath. |
+| Touch (CST8xx, polled over I2C every 20 ms) | Only a tap is recognised (down and up within 0.7 s, under 40 px of travel). On the Archon page: open the run list. On the Factory page: walk the rows. During an attention flash: open the card. Run list: open the selected run's graph. Graph: refresh now. Ignored elsewhere. |
 | Archon run list | Rotate = select (no wrap); tap = open graph; press or double-click = back to the Archon page. Refetched every 10 s. |
+| Factory walk | Touch the Factory page: rotate = move along the rows (white outline), the bottom band shows the row's stages ("Link 1 \| Triage 2") and up to two item titles, the one that needs you first; tap = refresh now; press or double-click = back. Pauses auto-cycle; closes after 5 min without input. |
+| Attention alert | Flash: any input opens the card (the input does nothing else). Card: rotate = next / previous queue entry; press, double-click or tap = done. The card closes by itself after 5 min, and both close when the queue empties (answered in Archon). Auto-cycle pauses while either is up. Entries are recognised by ref (last 32 remembered), so each flashes once. |
 | Archon graph | Rotate = move the focus one node (row by row, left to right), the view pans so the focused row is centred; press = back to the list; double-click = back to the Archon page. Refetched every 8 s; starts on the first running (else first failed) node. Both views pause auto-cycle and close after 5 min without input. |
 | Backlight | 80 % PWM; dims to 20 % after 10 min idle at night (11 PM–7 AM), any input restores |
 
@@ -126,7 +168,9 @@ src/main.cpp          setup/loop, task wiring
 src/net.cpp/.h        WiFi connect/reconnect, HTTP poll of host, JSON -> model
 src/model.h           Provider/Window/Money structs, status enum
 src/ui/*.cpp/.h       LVGL screens, arcs, transitions, icons
-src/ui_archon.cpp     Archon run list + workflow graph screens; src/archon.h = their data
+src/ui_archon.cpp     Archon run list + workflow graph screens; src/archon.h = their data (+ AtQueue)
+src/ui_factory.cpp    Archon Factory page (pipeline canvas); data = Model.factory
+src/ui_alert.cpp      Attention flash, ask card and bell badge (top layer)
 src/input.cpp/.h      encoder ISR (GPIO 42/4), PCF8574 button, click/double-click, touch tap
 src/board.cpp/.h      Arduino_GFX ST7701 bring-up, PCF8574 power sequence, backlight, LED
 include/board_pins.h  pin map (from docs/crowpanel-2.1-rotary.md)
@@ -144,6 +188,7 @@ progress bar under the cp1252 code page and the upload hangs part-way.
 ```
 host/agent.py            entry: scheduler threads + HTTP server on :8787
 host/providers/*.py      one adapter per provider: fetch() -> dict, raises on failure
+host/providers/factory.py  Factory map digest + Attention Queue digest (/api/attention, test injection)
 host/status.py           threshold -> status, spend_30d, snapshot bookkeeping
 host/config.example.toml keys, thresholds, subscription fees, poll intervals, port
 host/config.toml         gitignored
