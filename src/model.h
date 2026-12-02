@@ -3,11 +3,11 @@
 #include <Arduino.h>
 #include <time.h>
 
-#define MAX_PROVIDERS 9
+#define MAX_PROVIDERS 10
 #define MAX_WINDOWS 3
 
 enum class Status : uint8_t { None, Ok, Warn, Crit, Stale, Error };
-enum class Kind : uint8_t { None, Windows, Money, Runs };
+enum class Kind : uint8_t { None, Windows, Money, Runs, Factory };
 
 struct Window {
   char label[12];
@@ -26,6 +26,26 @@ struct Runs {
   uint32_t running, completed, failed, cancelled;
   uint32_t waiting;      // queued or paused at an approval gate
   uint32_t total;
+};
+
+// Archon's Factory map (provider "factory"): one row per card of the map, a group of stages or a lone
+// stage, in flow order. Only one provider has it, so it lives on the Model, not on every Provider.
+#define FX_MAX_STAGES 12
+#define FX_MAX_TITLES 2
+
+struct FxStage {
+  char label[26];
+  char detail[48];       // "Link 1 | Triage 2": which stages of a group hold the items ("" = n/a)
+  uint16_t items, working, needYou;
+  uint8_t nTitles;
+  char titles[FX_MAX_TITLES][32];   // items in it, the ones that need you first
+};
+
+struct Factory {
+  char project[32], pack[32];
+  uint16_t items, working, needYou, decide, merged7d;
+  uint8_t nStages, landed;          // landed = the row that counts merged items
+  FxStage stages[FX_MAX_STAGES];
 };
 
 struct Provider {
@@ -54,6 +74,7 @@ struct Model {
   float spend30d;
   uint8_t nProviders;
   Provider providers[MAX_PROVIDERS];
+  Factory factory;        // valid when a provider has kind Factory
 };
 
 inline time_t nowLocal(const Model &m) { return time(nullptr) + (time_t)m.tzOffsetMin * 60; }

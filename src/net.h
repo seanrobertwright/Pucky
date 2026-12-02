@@ -17,3 +17,7 @@ uint32_t netArchonRunsSeq();
 uint32_t netArchonGraphSeq();
 void netArchonGetRuns(ArRuns &out);      // thread-safe copies
 void netArchonGetGraph(ArGraph &out);
+
+// Attention Queue: polled on its own short cadence; watch the sequence number for new answers.
+uint32_t netAttentionSeq();
+void netAttentionGet(AtQueue &out);

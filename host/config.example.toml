@@ -3,7 +3,7 @@
 port = 8787
 
 # Dial order, left to right when turning clockwise.
-order = ["claude", "codex", "copilot", "kiro", "openrouter", "antigravity", "zai", "deepseek", "archon"]
+order = ["claude", "codex", "copilot", "kiro", "openrouter", "antigravity", "zai", "deepseek", "archon", "factory"]
 
 [thresholds]
 window_warn_pct = 80
@@ -99,3 +99,16 @@ max_backoff_s = 120     # a local server is often just not running; re-check soo
 # recent_finished = N also lists the N most recent finished runs, so there is something to open
 # while nothing is running (0 = active runs only).
 recent_finished = 0
+
+[providers.factory]
+# Archon's Factory tab (/console/factory): the stages of a workflow pack and the items in each.
+# Touch the Factory page on the dial to walk the stages with the knob. The same Archon server also
+# feeds the Attention Queue alert (the dial polls /api/attention and flashes on anything new);
+# try it with http://<this PC>:8787/api/attention/test
+enabled = true
+poll_s = 20
+max_backoff_s = 120
+# base_url = "http://localhost:3090"
+# project = ""          # codebase id or name; default: the first project that stages a pack, like the console
+# pack = ""             # when the project stages several packs; default: its first
+# demo = true           # made-up stages and items, for trying the screen without a staged pack
